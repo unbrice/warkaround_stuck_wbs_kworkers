@@ -24,3 +24,10 @@ rustix = { version = "1.0.8", features = ["fs"] }
 codegen-units = 1 # 3% size gain, for esthetic reasons.
 lto = true        # Removes dead code, 20% smaller binary and build is fast anyway.
 panic = "abort"   # Unwinding is legacy behavior.
+
+[dev-dependencies]
+criterion = "0.8.2"
+
+[[bench]]
+name = "system_benchmark"
+harness = false
