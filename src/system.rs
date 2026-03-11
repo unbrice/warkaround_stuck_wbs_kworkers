@@ -18,10 +18,24 @@ pub struct ProcInfo {
 
 /// A predicate used to identify `kworker` processes that should be monitored.
 ///
-/// This trait is used as a bound for the `is_kworker` closure, allowing for more structured
-/// and testable code.
-pub trait IsKworkerFn: Fn(&ProcInfo) -> bool {}
-impl<T: Fn(&ProcInfo) -> bool> IsKworkerFn for T {}
+/// This trait allows filtering processes in two stages to optimize performance. First, by
+/// checking the process command name (`comm`), and then by checking other info like `uid`.
+pub trait IsKworkerFn {
+    /// Returns true if the given process command matches the target.
+    fn matches_comm(&self, comm: &str) -> bool;
+    /// Returns true if the given user ID matches the target.
+    fn matches_info(&self, uid: u32) -> bool;
+}
+
+impl<T: IsKworkerFn> IsKworkerFn for &T {
+    fn matches_comm(&self, comm: &str) -> bool {
+        (*self).matches_comm(comm)
+    }
+
+    fn matches_info(&self, uid: u32) -> bool {
+        (*self).matches_info(uid)
+    }
+}
 
 /// Defines the contract for system-level operations required by the workaround.
 ///
@@ -49,27 +63,32 @@ pub trait System {
 /// The production implementation of the `System` trait, interacting with the live system.
 pub struct LiveSystem;
 
-fn to_proc_info(p: Process) -> Result<ProcInfo> {
-    let stat = p.stat().context("failed to read process stat")?;
-    let uid = p.uid().context("failed to read process uid")?;
-    let starttime = stat
-        .starttime()
-        .get()
-        .context("failed to get process start time")?;
-    Ok(ProcInfo {
-        uid,
-        comm: stat.comm,
-        starttime,
-    })
-}
-
 impl System for LiveSystem {
     fn find_oldest_kworker<F: IsKworkerFn>(&self, is_kworker: F) -> Result<Option<ProcInfo>> {
         let processes = all_processes().context("failed to list all processes")?;
         let oldest_kworker = processes
             .filter_map(Result::ok)
-            .filter_map(|p| to_proc_info(p).ok())
-            .filter(is_kworker)
+            .filter_map(|p| {
+                let stat = p.stat().ok()?;
+
+                // Fast path: filter by comm first
+                if !is_kworker.matches_comm(&stat.comm) {
+                    return None;
+                }
+
+                // Slower path: check uid and compute starttime
+                let uid = p.uid().ok()?;
+                if !is_kworker.matches_info(uid) {
+                    return None;
+                }
+
+                let starttime = stat.starttime().get().ok()?;
+                Some(ProcInfo {
+                    uid,
+                    comm: stat.comm,
+                    starttime,
+                })
+            })
             .min_by_key(|p| p.starttime);
         Ok(oldest_kworker)
     }
@@ -105,13 +124,17 @@ impl System for LiveSystem {
             };
 
             if let Ok(proc) = Process::new(pid) {
-                if let Ok(info) = to_proc_info(proc) {
-                    if is_kworker(&info) {
-                        debug!(
-                            "Detected matching kworker (pid {}, comm: '{}'), returning",
-                            pid, info.comm
-                        );
-                        return Ok(());
+                if let Ok(stat) = proc.stat() {
+                    if is_kworker.matches_comm(&stat.comm) {
+                        if let Ok(uid) = proc.uid() {
+                            if is_kworker.matches_info(uid) {
+                                debug!(
+                                    "Detected matching kworker (pid {}, comm: '{}'), returning",
+                                    pid, stat.comm
+                                );
+                                return Ok(());
+                            }
+                        }
                     }
                 }
             }

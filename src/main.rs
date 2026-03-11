@@ -12,7 +12,21 @@ use glob_match::glob_match;
 use log::{debug, error, info, warn};
 use std::thread::sleep;
 use std::time::Duration;
-use system::{LiveSystem, System};
+use system::{IsKworkerFn, LiveSystem, System};
+
+struct KworkerMatcher<'a> {
+    process_glob: &'a str,
+}
+
+impl<'a> IsKworkerFn for KworkerMatcher<'a> {
+    fn matches_comm(&self, comm: &str) -> bool {
+        glob_match(self.process_glob, comm)
+    }
+
+    fn matches_info(&self, uid: u32) -> bool {
+        uid == 0
+    }
+}
 
 /// The polling interval when a matching `kworker` process is running but has not yet exceeded
 /// its time threshold. This is a tight loop to catch it as soon as it does.
@@ -86,10 +100,10 @@ fn workaround<T: System>(
     process_glob: &str,
     runtime_threshold: &chrono::Duration,
 ) -> anyhow::Result<Duration> {
-    let is_kworker = |p: &crate::system::ProcInfo| p.uid == 0 && glob_match(process_glob, &p.comm);
+    let is_kworker = KworkerMatcher { process_glob };
 
     let oldest_kworker = system
-        .find_oldest_kworker(is_kworker)
+        .find_oldest_kworker(&is_kworker)
         .context("failed to scan for matching kworker processes")?;
 
     if let Some(kworker) = oldest_kworker {
@@ -112,7 +126,7 @@ fn workaround<T: System>(
     } else {
         info!("No matching kworkers found, waiting for a new one to appear");
         system
-            .wait_for_kworker(is_kworker, MAX_MONITOR_DURATION)
+            .wait_for_kworker(&is_kworker, MAX_MONITOR_DURATION)
             .context("failed to wait for kworker process")?;
         Ok(Duration::from_secs(0))
     }
@@ -180,7 +194,9 @@ mod tests {
 
     impl System for MockSystem {
         fn find_oldest_kworker<F: IsKworkerFn>(&self, is_kworker: F) -> Result<Option<ProcInfo>> {
-            Ok(self.kworker.clone().filter(|p| is_kworker(p)))
+            Ok(self.kworker.clone().filter(|p| {
+                is_kworker.matches_comm(&p.comm) && is_kworker.matches_info(p.uid)
+            }))
         }
 
         fn now(&self) -> chrono::DateTime<chrono::Local> {
